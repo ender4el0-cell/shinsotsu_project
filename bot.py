@@ -1,83 +1,117 @@
-import telebot
-import sqlite3
-import requests
-import pykakasi
+"""
+Telegram-бот с расписанием занятий и статусом транспорта Токио.
+"""
+
+import os
 from datetime import datetime
 
+import requests
+import telebot
+import pykakasi
+import sqlite3
+import webbrowser
+import json
+from bs4 import BeautifulSoup
+from telebot import types
 
-BOT_TOKEN = "***"
+weather_api = "cf069726840a5350d6e7a90a21ecf341"
+
+# ============================================================
+# КОНФИГУРАЦИЯ
+# ============================================================
+
+BOT_TOKEN = os.environ.get("BOT_TOKEN")
+if not BOT_TOKEN:
+    raise RuntimeError(
+        "BOT_TOKEN не задан. Установите переменную окружения BOT_TOKEN."
+    )
+
+DB_PATH = "schedule.db"
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
-
-# Initializing pykakasi (new API)
 kakasi = pykakasi.kakasi()
 
-# Dictionary of Readings for Teachers (correct if necessary!)
+DAYS_MAP = {
+    0: "Monday",
+    1: "Tuesday",
+    2: "Wednesday",
+    3: "Thursday",
+    4: "Friday",
+    5: "Saturday",
+    6: "Sunday",
+}
+
+# Словарь произношений для учителей (исправлять при необходимости!)
 TEACHER_READINGS = {
     "岡": "おか",
-    "小笠原(義)": "おがさわら(よし)",
+    "小笠原": "おがさわら",
     "田邊": "たなべ",
-    "熊谷": "くまがい",      # pykakasi - くまがや
+    "熊谷": "くまがい",      # pykakasi даёт くまがや
     "山崎": "やまざき",
     "岡本": "おかもと",
     "日本語": "にほんご",
-    "矢ケ崎": "やがさき",    # pykakasi - やケさき
+    "矢ケ崎": "やがさき",    # pykakasi даёт やケさき
     "花井": "はない",
-    "柳谷": "やなぎや",      # pykakasi - やなぎたに
+    "柳谷": "やなぎや",      # pykakasi даёт やなぎたに
 }
 
+TOKYO_LINES = [
+    "山手線", "中央線", "総武線", "京浜東北線", "埼京線",
+    "湘南新宿ライン", "東京メトロ", "丸ノ内線", "銀座線",
+    "日比谷線", "東西線", "千代田線", "有楽町線", "半蔵門線",
+    "南北線", "副都心線", "都営", "浅草線", "三田線",
+    "新宿線", "大江戸線", "京王", "小田急", "東急", "西武",
+]
 
-def add_furigana(text, use_teacher_dict=False):
-    """Adds furigana to kanji text.."""
+METRO_URL = "https://transit.yahoo.co.jp/diainfo/area/4"
+
+
+# ============================================================
+# ФУРИГАНА
+# ============================================================
+
+def add_furigana(text: str, use_teacher_dict: bool = False) -> str:
+    """Добавляет фуригану к тексту с кандзи."""
     if use_teacher_dict and text in TEACHER_READINGS:
         return f"{text}（{TEACHER_READINGS[text]}）"
 
-    # Checking if there are kanji in the text
     has_kanji = any('\u4e00' <= char <= '\u9fff' for char in text)
     if not has_kanji:
         return text
 
-    # Using Pykakasi for conversion (new API)
     result = kakasi.convert(text)
-    reading = ''.join([item['hira'] for item in result])
+    reading = ''.join(item['hira'] for item in result)
 
-    # If the reading matches the original, furigana is not needed.
     if reading == text:
         return text
 
     return f"{text}（{reading}）"
 
-def get_all_schedule():
-    conn = sqlite3.connect("schedule.db")
-    cursor = conn.cursor()
 
-    # Select everything, sorting by day
+# ============================================================
+# РАБОТА С БАЗОЙ ДАННЫХ (РАСПИСАНИЕ)
+# ============================================================
+
+def get_all_schedule():
+    """Возвращает всё расписание, отсортированное по порядку добавления."""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
     cursor.execute("""
         SELECT day, subject, teacher, room, time
         FROM schedule
-        ORDER BY id  -- or another column that determines the order of lessons
+        ORDER BY id
     """)
-
     rows = cursor.fetchall()
     conn.close()
     return rows
 
+
 def get_today_schedule():
-    """Получает расписание на сегодня."""
-    conn = sqlite3.connect("schedule.db")
+    """Возвращает расписание на сегодня и название дня недели."""
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
 
-    # Determine the day of the week in English (as in the database)
-    days_map = {
-        0: "Monday",
-        1: "Tuesday",
-        2: "Wednesday",
-        3: "Thursday",
-        4: "Friday",
-        5: "Saturday",
-        6: "Sunday"
-    }
-    today = days_map[datetime.now().weekday()]
+    today = DAYS_MAP[datetime.now().weekday()]
 
     cursor.execute("""
         SELECT day, subject, teacher, room, time
@@ -91,65 +125,86 @@ def get_today_schedule():
     return rows, today
 
 
-def parse_time(time_str):
-    """Parses time from a string like '9:20 - 10:50' and returns start, end."""
+# ============================================================
+# РАБОТА СО ВРЕМЕНЕМ / ТЕКУЩИЙ УРОК
+# ============================================================
+
+def parse_time(time_str: str):
+    """Парсит строку вида '9:20 - 10:50' в (start, end)."""
     try:
         parts = time_str.split(" - ")
         start = datetime.strptime(parts[0].strip(), "%H:%M").time()
         end = datetime.strptime(parts[1].strip(), "%H:%M").time()
         return start, end
-    except:
+    except (ValueError, IndexError):
         return None, None
 
 
-def get_current_lesson_index(rows):
-    """Determines the index of the current lesson. Returns -1 if there is no lesson."""
+def get_current_lesson_index(rows) -> int:
+    """Возвращает индекс текущего урока или -1, если урока нет."""
     now = datetime.now().time()
 
-    for i, (day, subject, teacher, room, time_str) in enumerate(rows):
+    for i, (_day, _subject, _teacher, _room, time_str) in enumerate(rows):
         start, end = parse_time(time_str)
         if start and end and start <= now <= end:
             return i
     return -1
 
 
-def get_tokyo_delays():
-    url = "https://tetsudo.rti-giken.jp/free/tetsudo_ver=0.1/last.json"
+# ============================================================
+# СТАТУС МЕТРО/ЖД ТОКИО
+# ============================================================
 
-    tokyo_keywords = [
-        "東京メトロ",
-        "都営",
-        "JR東日本",
-        "京王",
-        "小田急",
-        "西武",
-        "東急"
-    ]
+def get_tokyo_delays() -> str:
+    """Парсит страницу Yahoo Transit и возвращает статус линий Токио."""
+    headers = {"User-Agent": "Mozilla/5.0"}
 
-    try:
-        response = requests.get(url, timeout=5)
-        response.raise_for_status()
-        data = response.json()
+    r = requests.get(METRO_URL, headers=headers, timeout=10)
+    soup = BeautifulSoup(r.text, "html.parser")
 
-        tokyo_delays = []
+    result = []
+    rows = soup.select("tr")
 
-        for line in data:
-            company = line.get("company", "")
-            name = line.get("name", "")
-            status = line.get("status", "")
+    for row in rows:
+        cols = row.find_all("td")
+        if len(cols) < 3:
+            continue
 
-            if any(k in company for k in tokyo_keywords):
-                tokyo_delays.append(f"{company} {name} — {status}")
+        line = cols[0].get_text(" ", strip=True)
+        status = cols[1].get_text(" ", strip=True)
+        detail = cols[2].get_text(" ", strip=True)
 
-        return tokyo_delays
+        if any(x in line for x in TOKYO_LINES) and "平常運転" not in status:
+            result.append(f"🚃 {line}\n⚠️ {status}\n📝 {detail}")
 
-    except Exception as e:
-        print("METRO ERROR:", e)
-        return None
+    if result:
+        return "\n\n".join(result)
 
+    return "✅ 東京の電車は平常運転です"
+
+
+# ============================================================
+# ХЕНДЛЕРЫ БОТА
+# ============================================================
 
 @bot.message_handler(commands=["start"])
 def start(message):
+    markup = types.ReplyKeyboardMarkup()
+    start_button = types.KeyboardButton("/start")
+    now_button = types.KeyboardButton("/now")
+    schedule_button = types.KeyboardButton("/schedule")
+    metro_button = types.KeyboardButton("/metro")
+    help_button = types.KeyboardButton("/help")
+    music_button = types.KeyboardButton("/site")
+    
+    markup.add(start_button)
+    markup.add(now_button)
+    markup.add(schedule_button)
+    markup.add(metro_button)
+    markup.add(help_button)
+    markup.add(music_button)
+    
+
     last_name = message.from_user.last_name or ""
     first_name = message.from_user.first_name or ""
 
@@ -161,9 +216,20 @@ def start(message):
         "/now — 今日の時間割（現在の授業をハイライト）\n"
         "/schedule — 週間時間割\n"
         "/help — ヘルプ\n"
-        "/metro — 東京の地下鉄遅延情報"
+        "/metro — 東京の地下鉄遅延情報", reply_markup=markup
     )
 
+@bot.message_handler(commands=["site", "website"])
+def site(message):
+    webbrowser.open("https://suno.com/@ender4el")
+    
+@bot.message_handler(commands=["weather"])
+def weather(message): 
+    city = message.text.replace("/weather", "").strip().lower()
+    res = requests.get(f"https://api.openweathermap.org/data/2.5/weather?q={city}&appid={weather_api}&units=metric&lang=ja")
+    bot.reply_to(message, f"🌤 {city}の天気情報を取得しました。")
+    data = json.loads(res.text)
+    bot.reply_to(message, str(data["main"]["temp"]))
 
 @bot.message_handler(commands=["schedule"])
 def schedule(message):
@@ -177,12 +243,10 @@ def schedule(message):
     current_day = ""
 
     for day, subject, teacher, room, time in rows:
-        # If the day has changed, add a nice separator
         if day != current_day:
             text += f"\n─── <b>{day}</b> ───\n"
             current_day = day
 
-        # Adding furigana to the subject and teacher
         subject_with_reading = add_furigana(subject)
         teacher_with_reading = add_furigana(teacher, use_teacher_dict=True)
 
@@ -197,7 +261,11 @@ def now(message):
     rows, today = get_today_schedule()
 
     if not rows:
-        bot.send_message(message.chat.id, f"📅 Today is <b>{today}</b> — a day off or no classes!!", parse_mode="HTML")
+        bot.send_message(
+            message.chat.id,
+            f"📅 Today is <b>{today}</b> — a day off or no classes!!",
+            parse_mode="HTML",
+        )
         return
 
     current_index = get_current_lesson_index(rows)
@@ -210,14 +278,12 @@ def now(message):
         teacher_with_reading = add_furigana(teacher, use_teacher_dict=True)
 
         if i == current_index:
-            # Current lesson - highlight
-            text += f"▶️ <b>今の授業:</b>\n"
+            text += "▶️ <b>今の授業:</b>\n"
             text += f"   ⏰ {time_str}\n"
             text += f"   📚 <b>{subject_with_reading}</b>\n"
             text += f"   👨‍🏫 {teacher_with_reading}\n"
             text += f"   🚪 {room}\n\n"
         else:
-            # Regular lesson
             text += f"⏰ {time_str} | {subject_with_reading}\n"
             text += f"└ {teacher_with_reading} ({room})\n"
 
@@ -229,17 +295,13 @@ def now(message):
 
 @bot.message_handler(commands=["metro"])
 def metro_status(message):
-    delays = get_tokyo_delays()
-    
-    if not delays:
-        bot.send_message(message.chat.id, "✅ 東京の地下鉄は現在正常に運行しています。")
-    else:
-        text = "⚠️ <b>東京の地下鉄遅延情報:</b>\n\n"
-        # We'll limit the output if there are too many delays to avoid spam.
-        for line in delays[:10]: 
-            text += f"• {line}\n"
-        bot.send_message(message.chat.id, text, parse_mode="HTML")
+    text = get_tokyo_delays()
 
+    bot.send_message(
+        message.chat.id,
+        f"<b>🚆 東京の運行情報</b>\n\n{text}",
+        parse_mode="HTML",
+    )
 
 
 @bot.message_handler(commands=["help"])
@@ -253,6 +315,10 @@ def help_message(message):
         "/metro — 東京の地下鉄遅延情報"
     )
 
+
+# ============================================================
+# ЗАПУСК
+# ============================================================
 
 if __name__ == "__main__":
     print("Bot is running...")
